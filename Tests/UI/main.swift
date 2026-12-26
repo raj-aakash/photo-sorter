@@ -77,4 +77,25 @@ check(list(Folder.ready) == Array(repeating: "JPG", count: 6) && list(Folder.edi
 m.again(.ready); check(m.deck.count == 6, "a second round of the good ones"); ready(); _ = key("d"); check(m.count(.ready) == 5 && list(Folder.delete).count == 8, "changing one moves its files")
 m.open(URL(fileURLWithPath: "/")); check(m.problem != nil, "the system drive is refused"); m.problem = nil
 m.home(); m.open(root); wait { m.screen == .summary }; check(m.count(.delete) == 5 && m.count(nil) == 0, "choices are back after reopening")
+// found in code review
+let one = base.appendingPathComponent("one"), two = base.appendingPathComponent("two")
+for (f, n) in [(one, 1), (two, 400)] { try fm.createDirectory(at: f, withIntermediateDirectories: true); for i in 0..<n { try fm.copyItem(at: d.appendingPathComponent("IMG_01.JPG"), to: f.appendingPathComponent("P\(i).JPG")) } }
+m.home(); m.open(one); m.open(two); wait { m.screen == .sort }; wait(1) { false }
+check(m.session?.root.lastPathComponent == "two", "opening a second folder while the first loads shows the second")
+ready(); m.choose(.ready); ready(); m.choose(.delete); ready()
+try? fm.removeItem(at: m.session!.root.appendingPathComponent("to delete")); m.undo(); m.problem = nil; m.undo(); m.problem = nil
+check(m.count(.ready) == 0, "a photo erased in Finder does not block earlier undos"); ready()
+let sim = Similar(), lost = Photo(id: "lost", name: "lost", files: [.init(home: base.appendingPathComponent("lost.jpg"), at: base.appendingPathComponent("lost.jpg"), print: "")])
+var asked = 0; sim.changed = { asked += 1; _ = sim.thumb(lost) }; _ = sim.thumb(lost); wait(1) { false }
+check(asked < 5, "a missing file is not read over and over (\(asked) times in 1 s)")
+func fingers(_ x: Double, _ phase: Int64) {
+    let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0)!
+    e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1); e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase); e.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: x); _ = m.scroll(NSEvent(cgEvent: e)!)
+}
+m.toggleZoom(); fingers(0, 1); fingers(150, 2); wait { m.zoom != nil }; fingers(0, 4); m.toggleZoom()
+let c0 = m.photos.filter { $0.choice != nil }.count; m.overStrip = true; swipe(-300, 0); m.overStrip = false
+check(m.photos.filter { $0.choice != nil }.count == c0 && m.drag == .zero, "zoom arriving during a swipe leaves nothing half done"); ready()
+for p in m.photos where p.choice == nil { try? m.session!.set(p, .ready) }
+m.finish(); m.send(.ready); while m.work != nil { _ = m.waiting(.ready) + m.count(.ready) + m.unusable(.edit); RunLoop.main.run(until: Date() + 0.0005) }
+check(m.waiting(.ready) == 0, "numbers can be read while files are moving")
 print(bad == 0 ? "UI TESTS PASSED" : "\(bad) FAILED"); exit(bad == 0 ? 0 : 1)
