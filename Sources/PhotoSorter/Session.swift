@@ -196,7 +196,7 @@ final class Session {
                 claims[f.at] = (id, sure)
             }
         }
-        var list: [Photo] = []
+        var list: [Photo] = [], known: [(id: String, files: [PhotoFile], cameHome: Int)] = []
         for (id, r) in saved.records {
             var files: [PhotoFile] = [], cameHome = 0
             for f in r.files {
@@ -207,6 +207,15 @@ final class Session {
                     files.append(now); home[h.path] = nil
                     if at != h { cameHome += 1 }     // put back by hand, or by `recover`
                 }
+            }
+            known.append((id, files, cameHome))
+        }
+        for (id, matched, cameHome) in known {
+            var files = matched
+            let r = saved.records[id]!
+            // One file of the shot was edited where it is. The other one is unchanged and still next to it, so it is the same shot.
+            if files.contains(where: { $0.kind != .sidecar && $0.at == $0.home }) {
+                for f in r.files where f.at == f.home { if let now = home.removeValue(forKey: abs(f.home).path) { files.append(now) } }
             }
             guard files.contains(where: { $0.kind != .sidecar }) else { continue }
             let allHome = cameHome > 0 && files.allSatisfy { $0.at == $0.home }
@@ -272,6 +281,8 @@ final class Session {
     /// ready and edit wait for `send`.
     func set(_ p: Photo, _ c: Choice?) throws {
         guard c != p.choice else { return }
+        let old = p.choice
+        findSidecars(p)
         let away = p.files.indices.filter { p.files[$0].at != p.files[$0].home }
         if let i = p.files.indices.first(where: { Files.isOffline(p.files[$0].at, volume: p.files[$0].volume) }) {
             throw SortError("\(p.files[i].at.lastPathComponent) is on a drive that is not connected. Connect it to change this photo.")
@@ -298,9 +309,24 @@ final class Session {
                 p.sent = true
             }
             p.choice = c
-        } catch { record(p); try? save(); throw error }
+        } catch { p.choice = old; record(p); try? save(); throw error }
         record(p)
         try save()
+    }
+
+    /// Photo editors write .xmp settings next to a photo at any time, also after it was sorted. They belong to the photo.
+    private func findSidecars(_ p: Photo) {
+        for f in p.files where f.kind != .sidecar {
+            for full in [false, true] where !full || f.kind == .raw {        // A.xmp, and A.NEF.xmp
+                func side(_ u: URL) -> URL { u.deletingLastPathComponent().appendingPathComponent((full ? u.lastPathComponent : Self.stem(u)) + ".xmp") }
+                let at = side(f.at), home = side(f.home)
+                func same(_ a: URL, _ b: URL) -> Bool { a.path.caseInsensitiveCompare(b.path) == .orderedSame }
+                guard Files.isRegularFile(at), !p.files.contains(where: { same($0.at, at) || same($0.home, home) }),
+                      !photos.contains(where: { q in q !== p && q.files.contains { same($0.at, at) } }) else { continue }
+                p.files.append(PhotoFile(home: home, at: at, print: print(at), volume: Files.volumeID(at)))
+                if at != home { owner[at.path] = p }
+            }
+        }
     }
 
     /// Moves every file of the list or none. The plan is written down first, so `recover` can undo it after a crash.
@@ -356,7 +382,9 @@ final class Session {
         var n = first
         while true {
             let out = names(n, base).map(dir.appendingPathComponent)
-            if !out.contains(where: isTaken) { return out }
+            // Also keep a raw file away from someone else's settings.
+            let sides = out.filter { rawExts.contains($0.pathExtension.lowercased()) }.flatMap { [$0.deletingPathExtension(), $0].map { $0.appendingPathExtension("xmp") } }
+            if !(out + sides).contains(where: isTaken) { return out }
             n += 1
         }
     }
@@ -373,6 +401,7 @@ final class Session {
         for (i, p) in todo.enumerated() {
             progress(i, todo.count)
             guard p.canSend(kind) else { r.skipped.append(p.name); continue }
+            if kind == .edit { findSidecars(p) }
             let which = p.files.indices.filter { kind == .ready ? p.files[$0].kind == .jpg : p.files[$0].kind != .jpg }
             do {
                 let names = freeNames(which.map { p.files[$0].at.lastPathComponent }, in: dir)

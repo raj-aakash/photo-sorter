@@ -92,7 +92,7 @@ final class Importer {
         for (i, b) in log.batches.enumerated() where items.contains(where: { b.files[$0.rel] == $0.key }) {
             let there = Self.contents(URL(fileURLWithPath: b.folder))
             var left = b.files
-            for (rel, key) in b.files where !there.contains(Self.mark(rel, key)) { left[rel] = nil; gone[rel + key] = rel }
+            for rel in Self.lost(b.files, there) { gone[rel + b.files[rel]!] = rel; left[rel] = nil }
             for (rel, key) in left { have.insert(rel + key) }
             if left.isEmpty { log.batches[i].files = [:] }
         }
@@ -147,18 +147,35 @@ final class Importer {
     private static func mark(_ rel: String, _ key: String) -> String {
         // Sorting can add _2 to a name, so only the start of the name and the size count.
         let base = (rel as NSString).lastPathComponent.lowercased(), size = key.split(separator: "-")[0]
-        return base.hasSuffix(".xmp") ? "xmp" : "\(stem(base))|\((base as NSString).pathExtension)|\(size)"
+        return "\(stem(base))|\((base as NSString).pathExtension)|\(size)"
     }
     private static func stem(_ base: String) -> String {
         let s = String(base.prefix { $0 != "." })
         guard let u = s.lastIndex(of: "_"), s.distance(from: u, to: s.endIndex) <= 3, Int(s[s.index(after: u)...]) != nil else { return s }
         return String(s[..<u])
     }
-    private static func contents(_ folder: URL) -> Set<String> {
-        var out: Set<String> = ["xmp"]
-        guard let w = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey]) else { return out }
-        for case let u as URL in w { if let n = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize { out.insert(mark(u.lastPathComponent, "\(n)-")) } }
+    /// Every file in the folder, by path inside it, with its size.
+    private static func contents(_ folder: URL) -> [String: Int] {
+        var out: [String: Int] = [:]
+        let root = Files.canonical(folder)
+        guard let w = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey]) else { return out }
+        for case let u as URL in w { if let n = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize { out[String(u.path.dropFirst(root.path.count + 1))] = n } }
         return out
+    }
+    /// Copied files that are gone. A file still in its place counts first, then a sorted one. Each file on the Mac counts once,
+    /// because uncompressed raw files all have the same size.
+    private static func lost(_ files: [String: String], _ there: [String: Int]) -> [String] {
+        var there = there, away: [String] = []
+        for (rel, key) in files {
+            if let n = there[rel], key.hasPrefix("\(n)-") { there[rel] = nil } else if !rel.lowercased().hasSuffix(".xmp") { away.append(rel) }
+        }
+        var spare: [String: Int] = [:]
+        for (rel, n) in there { spare[mark(rel, "\(n)-"), default: 0] += 1 }
+        return away.sorted().filter { rel in
+            let m = mark(rel, files[rel]!), n = spare[m] ?? 0
+            spare[m] = n - 1
+            return n <= 0
+        }
     }
 
     /// Never replaces a file: if the card has a changed version of a file copied before, it gets a _2 name.

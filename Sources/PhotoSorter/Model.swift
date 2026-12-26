@@ -32,6 +32,8 @@ final class Model: ObservableObject {
     private var undoStack: [(id: String, old: Choice?)] = []
     private var timer: Timer?, monitors: [Any] = [], swiping = false
     private let stop = Stop()
+    private let opener = DispatchQueue(label: "open", qos: .userInitiated)     // one folder at a time
+    private var opening = 0                 // the newest folder asked for
 
     private final class Stop {              // read by the copying thread
         private let lock = NSLock(); private var on = false
@@ -41,9 +43,23 @@ final class Model: ObservableObject {
     var photos: [Photo] { session?.photos ?? [] }
     var current: Photo? { deck.indices.contains(index) ? deck[index] : nil }
     var canUndo: Bool { !undoStack.isEmpty && (screen == .sort || screen == .summary) }
-    func count(_ c: Choice?) -> Int { photos.filter { $0.choice == c }.count }
-    func waiting(_ c: Choice) -> Int { photos.filter { $0.choice == c && !$0.sent && $0.canSend(c) }.count }
-    func unusable(_ c: Choice) -> Int { photos.filter { $0.choice == c && !$0.sent && !$0.canSend(c) }.count }
+    /// The numbers on screen. While files are moving, another thread changes the photos, so the window shows the numbers from before.
+    private struct Tally { var all: [Choice?: Int] = [:], waiting: [Choice?: Int] = [:], unusable: [Choice?: Int] = [:], sent: [Choice?: Int] = [:] }
+    private var frozen: Tally?
+    private var tally: Tally {
+        if let frozen { return frozen }
+        var t = Tally()
+        for p in photos {
+            t.all[p.choice, default: 0] += 1
+            guard let c = p.choice else { continue }
+            if p.sent { t.sent[c, default: 0] += 1 } else if p.canSend(c) { t.waiting[c, default: 0] += 1 } else { t.unusable[c, default: 0] += 1 }
+        }
+        return t
+    }
+    func count(_ c: Choice?) -> Int { tally.all[c] ?? 0 }
+    func waiting(_ c: Choice) -> Int { tally.waiting[c] ?? 0 }
+    func unusable(_ c: Choice) -> Int { tally.unusable[c] ?? 0 }
+    func hasSent(_ c: Choice) -> Bool { tally.sent[c] != nil }
     /// Nothing is covering the window.
     var isFree: Bool { problem == nil && work == nil && !showHelp && NSApp.modalWindow == nil }
 
@@ -136,11 +152,12 @@ final class Model: ObservableObject {
         auto = false; zoom = nil; session = nil; deck = []; dest = nil; undoStack = []
         loader.reset(); similar.reset()
         screen = .loading
-        let stateDir = stateDir
-        DispatchQueue.global(qos: .userInitiated).async {
+        opening += 1
+        let stateDir = stateDir, mine = opening
+        opener.async {
             let r = Result { try Session(root: url, stateDir: stateDir) }
             DispatchQueue.main.async {
-                guard self.screen == .loading else { return }
+                guard self.screen == .loading, self.opening == mine else { return }
                 switch r {
                 case .failure(let e): self.screen = .welcome; self.problem = Problem(title: "“\(url.lastPathComponent)” could not be opened", text: e.localizedDescription)
                 case .success(let s) where s.photos.isEmpty:
@@ -209,7 +226,11 @@ final class Model: ObservableObject {
             loader.retry(p)
             if let i = deck.firstIndex(where: { $0.id == p.id }) { screen = .sort; go(i) }
             else { start(photos, "All Photos", at: photos.firstIndex { $0.id == p.id } ?? 0) }
-        } catch { drag = .zero; problem = Problem(title: "Could not undo", text: error.localizedDescription) }
+        } catch {
+            drag = .zero; problem = Problem(title: "Could not undo", text: error.localizedDescription)
+            // Files erased in Finder cannot come back. Forget this step, so that the ones before it can still be undone.
+            if p.files.contains(where: { !Files.exists($0.at) && !Files.isOffline($0.at, volume: $0.volume) }) { undoStack.removeLast() }
+        }
     }
 
     private func restartTimer() {
@@ -222,11 +243,12 @@ final class Model: ObservableObject {
     }
 
     func toggleZoom() {
+        swiping = false; drag = .zero
         if zoom != nil { zoom = nil; pan = .zero; return }
         guard screen == .sort, let p = current, let url = p.display else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let img = Loader.decode(url, 12000)
-            DispatchQueue.main.async { if self.current?.id == p.id, self.screen == .sort { self.pan = .zero; self.zoom = img } }
+            DispatchQueue.main.async { if self.current?.id == p.id, self.screen == .sort { self.swiping = false; self.drag = .zero; self.pan = .zero; self.zoom = img } }
         }
     }
 
@@ -271,6 +293,7 @@ final class Model: ObservableObject {
     }
 
     func scroll(_ e: NSEvent) -> Bool {
+        if swiping, !isFree { swiping = false; drag = .zero }      // a message appeared in the middle of a swipe
         guard screen == .sort, isFree, e.hasPreciseScrollingDeltas, !(e.window is NSPanel) else { return false }
         if overStrip, !swiping { return false }
         if zoom != nil { setPan(CGSize(width: pan.width + e.scrollingDeltaX, height: pan.height + e.scrollingDeltaY)); return true }
@@ -297,12 +320,14 @@ final class Model: ObservableObject {
     func send(_ c: Choice) {
         guard let s = session, work == nil, waiting(c) > 0 else { return }
         let base = dest ?? s.root, title = c == .ready ? "Moving JPGs to “\(Folder.ready)”" : "Moving raw files to “\(Folder.edit)”"
+        frozen = tally
         work = Work(title: title)
         DispatchQueue.global(qos: .userInitiated).async {
             let r = Result { try s.send(c, to: base) { i, n in
                 DispatchQueue.main.async { if self.work != nil { self.work = Work(title: title, detail: "\(i + 1) of \(n)", done: Double(i) / Double(n)) } }
             } }
             DispatchQueue.main.async {
+                self.frozen = nil
                 self.work = nil
                 self.loader.reset()
                 switch r {

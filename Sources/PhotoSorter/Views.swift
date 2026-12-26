@@ -336,7 +336,7 @@ struct Summary: View {
                 Text(note(c)).font(.callout).foregroundStyle(.secondary)
             }.accessibilityElement(children: .combine)
             Spacer()
-            if m.photos.contains(where: { $0.choice == c && $0.sent }) { Button("Show in Finder") { m.reveal(c) }.accessibilityLabel("Show \(c.title) in Finder") }
+            if m.hasSent(c) { Button("Show in Finder") { m.reveal(c) }.accessibilityLabel("Show \(c.title) in Finder") }
             Button("Sort Again") { m.again(c) }.disabled(m.count(c) == 0).help("Go through only these photos and change any of them").accessibilityLabel("Sort \(c.title) again")
             if let button { Button(button) { m.send(c) }.buttonStyle(.borderedProminent).disabled(m.waiting(c) == 0) }
         }.padding(.vertical, 4)
