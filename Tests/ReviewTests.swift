@@ -65,6 +65,28 @@ enum ReviewTests {
             try fm.setAttributes([.immutable: false], ofItemAtPath: r.appendingPathComponent("A.JPG").path)
             check(e.contains("locked") && s.photos[0].choice == nil, "a locked file stays put and says why")
         }
+        do { // a failed delete must not lose the earlier choice
+            let (r, st) = try fresh(), f = r.appendingPathComponent("A.JPG"); try put(f, "a")
+            var s = try Session(root: r, stateDir: st); try s.set(s.photos[0], .ready)
+            try fm.setAttributes([.immutable: true], ofItemAtPath: f.path); try? s.set(s.photos[0], .delete); try fm.setAttributes([.immutable: false], ofItemAtPath: f.path)
+            let now = s.photos[0].choice; s = try Session(root: r, stateDir: st)
+            check(now == .ready && s.photos[0].choice == .ready, "a failed delete keeps the earlier choice")
+        }
+        for (name, old) in [("A.xmp", false), ("A.xmp", true), ("A.NEF.xmp", false)] { // edit settings written after the choice was made
+            let (r, st) = try fresh(); for e in ["JPG", "NEF"] { try put(r.appendingPathComponent("A.\(e)"), e) }
+            if old { try put(r.appendingPathComponent(name), "x") }
+            var s = try Session(root: r, stateDir: st); try s.set(s.photos[0], .edit)
+            try put(r.appendingPathComponent(name), "new settings"); s = try Session(root: r, stateDir: st); _ = try s.send(.edit, to: r)
+            check(text(r.appendingPathComponent("to edit/\(name)")) == "new settings", "edit settings \(old ? "changed" : "made") later move with the raw file (\(name))")
+            try? fm.removeItem(at: r.appendingPathComponent("to edit/\(name)")); s = try Session(root: r, stateDir: st)
+            try put(r.appendingPathComponent("to edit/\(name)"), "made there"); try s.set(s.photos[0], .ready)
+            check(text(r.appendingPathComponent(name)) == "made there", "and come back with it (\(name))")
+        }
+        do { // the JPG of a pair is edited where it is
+            let (r, st) = try fresh(); for e in ["JPG", "NEF"] { try put(r.appendingPathComponent("A.\(e)"), e) }
+            var s = try Session(root: r, stateDir: st); try s.set(s.photos[0], .ready); try put(r.appendingPathComponent("A.JPG"), "edited picture"); s = try Session(root: r, stateDir: st)
+            check(s.photos.count == 1 && s.photos[0].files.count == 2 && s.photos[0].choice == .ready, "editing a JPG does not split it from its raw file (\(s.photos.count) photos)")
+        }
         do { // the same folder in two running copies of the app
             let (r, st) = try fresh(); try put(r.appendingPathComponent("A.JPG"), "a"); _ = try Session(root: r, stateDir: st)
             let p = Process(), o = Pipe(); p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]); p.arguments = ["worker", r.path, st.path, r.path, "1"]; p.standardOutput = o
@@ -91,6 +113,10 @@ enum ReviewTests {
         let (twin, _) = try fresh(), when = try fm.attributesOfItem(atPath: card.appendingPathComponent("DCIM/1/A.JPG").path)[.modificationDate]!
         try put(twin.appendingPathComponent("DCIM/1/A.JPG"), "dcim/1/a.jpg"); try fm.setAttributes([.modificationDate: when], ofItemAtPath: twin.appendingPathComponent("DCIM/1/A.JPG").path)
         let t = try imp(twin); check(t.copied == 1 && text(t.folder.appendingPathComponent("DCIM/1/A.JPG")) == "dcim/1/a.jpg", "a second card with the same name, size and date is not mistaken for the first")
+        let (same, _) = try fresh()   // uncompressed raw files all have one size
+        for p in ["DCIM/1/D_11.NEF", "DCIM/1/D_12.NEF", "DCIM/1/E_0001.NEF", "DCIM/2/E_0001.NEF"] { try put(same.appendingPathComponent(p), p.suffix(15).padding(toLength: 20, withPad: p, startingAt: 0)) }
+        let u = try imp(same); for p in ["DCIM/1/D_12.NEF", "DCIM/2/E_0001.NEF"] { try fm.removeItem(at: u.folder.appendingPathComponent(p)) }
+        let miss = try imp(same).missing; check(miss == ["DCIM/1/D_12.NEF", "DCIM/2/E_0001.NEF"], "a lost copy is noticed even if another file has its size (\(miss))")
     }
 
     /// Two real (disk image) drives with one name, and a drive pulled out halfway through a pair.
